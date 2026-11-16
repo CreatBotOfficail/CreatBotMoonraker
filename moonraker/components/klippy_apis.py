@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 import logging
-from ..utils import Sentinel
+from ..utils import Sentinel, ServerError
 from ..common import WebRequest, APITransport, RequestType
 
 # Annotation imports
@@ -40,6 +40,11 @@ STATUS_ENDPOINT = "objects/query"
 OBJ_LIST_ENDPOINT = "objects/list"
 REG_METHOD_ENDPOINT = "register_remote_method"
 KTAMV_ENDPOINT = "ktamv/result"
+
+
+class FilamentNotLoadedError(ServerError):
+    """A print was refused because a required extruder has no filament."""
+
 
 class KlippyAPI(APITransport):
     def __init__(self, config: ConfigHelper) -> None:
@@ -92,7 +97,10 @@ class KlippyAPI(APITransport):
     async def _gcode_start_print(self, web_request: WebRequest) -> str:
         filename: str = web_request.get_str('filename')
         user = web_request.get_current_user()
-        return await self.start_print(filename, user=user)
+        try:
+            return await self.start_print(filename, user=user)
+        except FilamentNotLoadedError:
+            return "ok"
 
     async def _gcode_restart(self, web_request: WebRequest) -> str:
         return await self.do_restart("RESTART")
@@ -173,9 +181,7 @@ class KlippyAPI(APITransport):
         return ret
 
     async def _check_required_filament(self, filename: str) -> None:
-        """Refuse to start the job when an extruder required by the file
-        has no filament loaded.
-        """
+        """Refuse the job when a required extruder has no filament loaded."""
         fmngr = self.server.lookup_component('file_manager')
         try:
             metadata: Dict[str, Any] = fmngr.get_metadata_storage().get(
@@ -183,7 +189,6 @@ class KlippyAPI(APITransport):
         except Exception:
             metadata = {}
         if not metadata:
-            # Without metadata the required extruders cannot be determined
             return
         required = set()
         filament_weights = metadata.get('filament_weights')
@@ -219,7 +224,6 @@ class KlippyAPI(APITransport):
             if name:
                 query[name] = None
         if not query:
-            # No filament sensor configured for any required tool
             return
         result = await self.query_objects(query, None)
         if not result:
@@ -228,26 +232,25 @@ class KlippyAPI(APITransport):
             sensor_name = sensor_map.get(tool, "")
             status = result.get(sensor_name) if sensor_name else None
             if not status:
-                # Sensor not configured: assume filament present
                 continue
             if not status.get('enabled', False):
-                # Sensor disabled by the user: allow printing without
-                # filament
+                # Sensor disabled by the user
                 continue
             if not status.get('filament_detected', False):
                 msg = "Left" if tool == 0 else "Right"
-                await self._notify_print_start_refused(
+                message = (
                     f"Unable to start print, no filament loaded on "
                     f"{msg} extruder")
                 logging.info(
                     f"Refusing to start print '{filename}', no filament "
                     f"detected on required {msg} extruder"
                     f"({sensor_name})")
-                raise self.server.error(
-                    f"Unable to start print, no filament loaded on "
-                    f"{msg} extruder", 400)
+                if await self._notify_print_start_refused(message):
+                    raise FilamentNotLoadedError(message)
+                raise self.server.error(message, 400)
 
-    async def _notify_print_start_refused(self, message: str) -> None:
+    async def _notify_print_start_refused(self, message: str) -> bool:
+        """Show a prompt with an Ok and Cancel button on the printer display."""
         commands = (
             'RESPOND TYPE=command MSG="action:prompt_begin '
             'Unable to Start Print"',
@@ -262,6 +265,8 @@ class KlippyAPI(APITransport):
                 await self.run_gcode(command)
         except Exception:
             logging.exception("Error sending print start prompt")
+            return False
+        return True
 
     async def pause_print(
         self, default: Union[Sentinel, _T] = Sentinel.MISSING
