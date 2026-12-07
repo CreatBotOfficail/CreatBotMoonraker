@@ -42,7 +42,10 @@ BASE_CONFIG: Dict[str, Dict[str, str]] = {
     }
 }
 
-OPTION_OVERRIDES = ("channel", "pinned_commit", "refresh_interval")
+# primary_branch allows models to pin klipper/moonraker to a
+# maintenance branch instead of the default "master".
+OPTION_OVERRIDES = ("channel", "pinned_commit", "refresh_interval",
+                    "primary_branch")
 
 class AppType(ExtendedEnum):
     NONE = 1
