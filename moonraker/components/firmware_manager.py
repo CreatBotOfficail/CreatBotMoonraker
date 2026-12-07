@@ -59,6 +59,11 @@ class FirmwareUpdate:
         self.current_progress = 0
         self.updating = False
         self.need_check_update = True
+        # Allow models to disable automatic MCU firmware flashing.
+        # Some MCU firmares report a version newer than the host, which
+        # would otherwise trigger a re-flash on every klipper start.
+        self.enable_firmware_update = config.getboolean(
+            'enable_firmware_update', True)
         self.notifier = None
         self.server.register_event_handler(
             "server:klippy_started", self._on_klippy_startup)
@@ -71,7 +76,8 @@ class FirmwareUpdate:
         return self.updating
 
     async def _on_klippy_startup(self, state: KlippyState) -> None:
-        if not self.need_check_update or not self._check_firmware_exists():
+        if (not self.need_check_update or not self.enable_firmware_update
+                or not self._check_firmware_exists()):
             return
         self.notifier = FirmwareUpdateNotifier(self.server)
         try:
@@ -232,7 +238,7 @@ class FirmwareUpdate:
 
     async def upgrade_needed_tool_mcus(self):
         for mcu_name, mcu_data in self.mcu_info.items():
-            if mcu_data.get('need_update', False) and mcu_name is not "mcu":
+            if mcu_data.get('need_update', False) and mcu_name != "mcu":
                 firmware_path = self._get_firmware_path(mcu_name, mcu_data.get('mcu_type', ''))
                 if firmware_path and self._check_firmware_exists(firmware_path):
                     self.notifier._set_current_firmware(mcu_name)
