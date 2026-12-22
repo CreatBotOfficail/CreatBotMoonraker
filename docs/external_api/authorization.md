@@ -633,3 +633,83 @@ All subsequent HTTP requests from untrusted clients must use the new key.
 Changing the API Key will not affect open websockets authenticated using
 the previous API Key.
 ///
+
+## Manage Trusted Clients
+
+```{.http .apirequest title="HTTP Request"}
+GET /access/trusted_clients
+POST /access/trusted_clients
+DELETE /access/trusted_clients
+```
+
+```{.json .apirequest title="JSON-RPC Request"}
+{
+    "jsonrpc": "2.0",
+    "method": "access.get_trusted_clients",
+    "id": 1323
+}
+```
+
+```{.json .apirequest title="JSON-RPC Request"}
+{
+    "jsonrpc": "2.0",
+    "method": "access.post_trusted_clients",
+    "params": {
+        "clients": [
+            "192.168.1.0/24",
+            "10.0.0.5"
+        ]
+    },
+    "id": 1324
+}
+```
+
+```{.json .apirequest title="JSON-RPC Request"}
+{
+    "jsonrpc": "2.0",
+    "method": "access.delete_trusted_clients",
+    "id": 1325
+}
+```
+
+```{.json .apiresponse title="Example Response"}
+{
+    "factory": [
+        "10.0.0.0/8",
+        "127.0.0.0/8",
+        "fe80::/10",
+        "::1"
+    ],
+    "user": [
+        "192.168.1.0/24",
+        "10.0.0.5"
+    ]
+}
+```
+
+/// api-response-spec
+    open: True
+
+| Field     |   Type   | Description                                                            |
+| --------- | :------: | ---------------------------------------------------------------------- |
+| `factory` | [string] | Read-only IP/CIDR and domain entries loaded from `trusted_clients`.    |
+| `user`    | [string] | User managed IP/CIDR entries persisted in `user_trusted_clients`.      |
+
+///
+
+`POST` replaces the user managed list with the entries in the `clients`
+argument and returns the updated lists.  Accepted entries are IPv4/IPv6
+addresses or CIDR networks; an address without a prefix is normalized
+as a single host, and IPv4-mapped IPv6 addresses are converted to IPv4.
+Invalid entries, networks with host bits set, and duplicates are
+rejected or normalized before the list is applied.  `DELETE` clears the
+user managed list and returns the updated lists.  Both `POST` and
+`DELETE` apply immediately and revoke existing trusted connections that
+are no longer authorized.
+
+/// note
+This endpoint only accepts requests originating from localhost.  User
+trusted clients are persisted in the `user_trusted_clients` option of the
+`[authorization]` section; the `factory` list is loaded from the
+`trusted_clients` option and cannot be modified by this endpoint.
+///

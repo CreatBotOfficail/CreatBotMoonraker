@@ -926,7 +926,7 @@ class FileSourceWrapper(ConfigSourceWrapper):
                 # skip empty lines, whitespace, and comments
                 continue
             line = line.expandtabs()
-            line_indent = len(line) - len(line.strip())
+            line_indent = len(line) - len(line.lstrip())
             if opt_indent != -1 and line_indent > opt_indent:
                 if last_option:
                     options[last_option]["end"] = idx + 1

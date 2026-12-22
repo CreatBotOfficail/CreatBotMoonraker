@@ -20,6 +20,7 @@ import logging
 from tornado.web import HTTPError
 from libnacl.sign import Signer, Verifier
 from ..utils import json_wrapper as jsonw
+from ..confighelper import FileSourceWrapper
 from ..common import RequestType, TransportType, SqlTableDefinition, UserInfo
 
 # Annotation imports
@@ -61,6 +62,9 @@ TRUSTED_CONNECTION_TIMEOUT = 3600
 FQDN_CACHE_TIMEOUT = 84000
 PRUNE_CHECK_TIME = 300.
 
+USER_TRUSTED_CLIENTS_OPTION = "user_trusted_clients"
+DOMAIN_REGEX = re.compile(r"([a-z0-9]+(-[a-z0-9]+)*\.?)+[a-z]{2,}$")
+
 USER_TABLE = "authorized_users"
 AUTH_SOURCES = ["moonraker", "ldap"]
 HASH_ITER = 100000
@@ -73,6 +77,98 @@ JWT_HEADER = {
     'alg': "EdDSA",
     'typ': "JWT"
 }
+
+
+def format_network(network: IPNetwork) -> str:
+    if network.prefixlen == network.max_prefixlen:
+        return str(network.network_address)
+    return str(network)
+
+
+def unwrap_ipv4_mapped(ip: IPAddr) -> IPAddr:
+    # Dual stack sockets report IPv4 peers as ::ffff:a.b.c.d
+    return getattr(ip, "ipv4_mapped", None) or ip
+
+
+def normalize_network(network: IPNetwork) -> IPNetwork:
+    mapped = getattr(network.network_address, "ipv4_mapped", None)
+    if mapped is not None and network.prefixlen >= 96:
+        return ipaddress.ip_network(
+            f"{mapped}/{network.prefixlen - 96}")
+    return network
+
+
+class TrustedClients:
+    def __init__(self) -> None:
+        self.factory_networks: List[IPNetwork] = []
+        self.factory_domains: List[str] = []
+        self.user_networks: List[IPNetwork] = []
+
+    @staticmethod
+    def _parse_network(value: str) -> IPNetwork:
+        try:
+            addr = ipaddress.ip_address(value)
+        except ValueError:
+            pass
+        else:
+            network = ipaddress.ip_network(
+                f"{addr}/{addr.max_prefixlen}")
+            return normalize_network(network)
+        return normalize_network(ipaddress.ip_network(value))
+
+    def add_factory_entry(self, value: str) -> Optional[str]:
+        # Preserve configured text: no normalization of host bits here
+        try:
+            network = self._parse_network(value)
+        except ValueError as e:
+            host_bits = "has host bits set" in str(e)
+        else:
+            self.factory_networks.append(network)
+            return None
+        if host_bits:
+            return (
+                f"Invalid CIDR expression '{value}' "
+                "in option 'trusted_clients'")
+        if DOMAIN_REGEX.match(value) is not None:
+            self.factory_domains.append(value.lower())
+            return None
+        return f"Invalid domain name '{value}' in option 'trusted_clients'"
+
+    def parse_user_entry(self, value: str) -> IPNetwork:
+        try:
+            return self._parse_network(value)
+        except (ValueError, TypeError):
+            raise ValueError(
+                f"Invalid IP address or network '{value}'") from None
+
+    def parse_user_entries(self, values: List[str]) -> List[IPNetwork]:
+        networks: List[IPNetwork] = []
+        for value in values:
+            if not isinstance(value, str):
+                raise ValueError(f"Invalid trusted client entry: {value!r}")
+            network = self.parse_user_entry(value.strip())
+            if network not in networks:
+                networks.append(network)
+        return networks
+
+    def apply_user(self, networks: List[IPNetwork]) -> None:
+        self.user_networks = networks
+
+    def contains(self, ip: IPAddr) -> bool:
+        candidates = (ip, unwrap_ipv4_mapped(ip))
+        for network in self.factory_networks + self.user_networks:
+            if any(addr in network for addr in candidates):
+                return True
+        return False
+
+    def export(self) -> Dict[str, List[str]]:
+        return {
+            "factory": [
+                format_network(n) for n in self.factory_networks
+            ] + self.factory_domains,
+            "user": [format_network(n) for n in self.user_networks]
+        }
+
 
 class UserSqlDefinition(SqlTableDefinition):
     name = USER_TABLE
@@ -125,6 +221,7 @@ class UserSqlDefinition(SqlTableDefinition):
 class Authorization:
     def __init__(self, config: ConfigHelper) -> None:
         self.server = config.get_server()
+        self.config = config
         self.login_timeout = config.getint('login_timeout', 90)
         self.force_logins = config.getboolean('force_logins', False)
         self.force_verify = config.getboolean('force_verify', False)
@@ -150,6 +247,7 @@ class Authorization:
             )
         database: DBComp = self.server.lookup_component('database')
         self.user_table = database.register_table(UserSqlDefinition())
+        self.trusted_clients_lock = asyncio.Lock()
         self.users: Dict[str, UserInfo] = {}
         self.api_key = uuid.uuid4().hex
         hi = self.server.get_host_info()
@@ -180,45 +278,17 @@ class Authorization:
                     domain.replace(".", "\\.").replace("*", ".*"))
 
         # Get Trusted Clients
-        self.trusted_ips: List[IPAddr] = []
-        self.trusted_ranges: List[IPNetwork] = []
-        self.trusted_domains: List[str] = []
+        self.trusted = TrustedClients()
         self.trusted_mqtt_clients: List[str] = [] # MQTT client id
         for val in config.getlist('trusted_clients', []):
-            # Check IP address
-            try:
-                tc = ipaddress.ip_address(val)
-            except ValueError:
-                pass
-            else:
-                self.trusted_ips.append(tc)
-                continue
-            # Check ip network
-            try:
-                tn = ipaddress.ip_network(val)
-            except ValueError as e:
-                if "has host bits set" in str(e):
-                    self.server.add_warning(
-                        f"[authorization]: Invalid CIDR expression '{val}' "
-                        "in option 'trusted_clients'")
-                    continue
-                pass
-            else:
-                self.trusted_ranges.append(tn)
-                continue
-            # Check hostname
-            match = re.match(r"([a-z0-9]+(-[a-z0-9]+)*\.?)+[a-z]{2,}$", val)
-            if match is not None:
-                self.trusted_domains.append(val.lower())
-            else:
-                self.server.add_warning(
-                    f"[authorization]: Invalid domain name '{val}' "
-                    "in option 'trusted_clients'")
+            warning = self.trusted.add_factory_entry(val)
+            if warning is not None:
+                self.server.add_warning(f"[authorization]: {warning}")
+        self._load_user_clients()
 
         t_clients = "\n".join(
-            [str(ip) for ip in self.trusted_ips] +
-            [str(rng) for rng in self.trusted_ranges] +
-            self.trusted_domains)
+            [format_network(n) for n in self.trusted.factory_networks] +
+            self.trusted.factory_domains)
         c_domains = "\n".join(self.cors_domains)
 
         logging.info(
@@ -284,6 +354,12 @@ class Authorization:
             transports=TransportType.HTTP | TransportType.WEBSOCKET,
             auth_required=False
         )
+        self.server.register_endpoint(
+            "/access/trusted_clients", RequestType.all(),
+            self._handle_trusted_clients_request,
+            transports=TransportType.HTTP | TransportType.WEBSOCKET,
+            auth_required=False
+        )
         wsm: WebsocketManager = self.server.lookup_component("websockets")
         wsm.register_notification("authorization:user_created")
         wsm.register_notification(
@@ -307,6 +383,40 @@ class Authorization:
         if need_sync:
             await self._sync_user_table()
         self.prune_timer.start(delay=PRUNE_CHECK_TIME)
+
+    def _load_user_clients(self) -> None:
+        networks: List[IPNetwork] = []
+        option = USER_TRUSTED_CLIENTS_OPTION
+        for value in self.config.getlist(option, []):
+            try:
+                network = self.trusted.parse_user_entry(value.strip())
+            except ValueError:
+                self.server.add_warning(
+                    f"[authorization]: Invalid trusted client '{value}' "
+                    f"in option '{option}'")
+                continue
+            if network not in networks:
+                networks.append(network)
+        self.trusted.apply_user(networks)
+        if networks:
+            logging.info(
+                "User Trusted Clients:\n" +
+                "\n".join(format_network(n) for n in networks))
+
+    async def _store_user_clients(self, networks: List[IPNetwork]) -> None:
+        cfg_source = self.config.get_source()
+        try:
+            if networks:
+                value = "\n".join(format_network(n) for n in networks)
+                self.config.set_option(USER_TRUSTED_CLIENTS_OPTION, value)
+            else:
+                cfg_source.remove_option(
+                    self.config.get_name(), USER_TRUSTED_CLIENTS_OPTION)
+            if isinstance(cfg_source, FileSourceWrapper):
+                await cfg_source.save()
+        except Exception as e:
+            raise self.server.error(
+                f"Failed to update trusted clients config: {e}") from e
 
     async def _sync_user(self, username: str) -> None:
         user = self.users[username]
@@ -512,6 +622,64 @@ class Authorization:
             "verify_required": login_req | self.force_verify,
             "trusted": request_trusted
         }
+
+    @staticmethod
+    def _is_local_request(web_request: WebRequest) -> bool:
+        ip = web_request.get_ip_address()
+        if ip is None:
+            return False
+        return unwrap_ipv4_mapped(ip).is_loopback
+
+    async def _evict_revoked_trusted_users(self) -> None:
+        revoked: List[Tuple[IPAddr, UserInfo]] = []
+        for ip, user_info in list(self.trusted_users.items()):
+            norm_ip = unwrap_ipv4_mapped(ip)
+            if self.trusted.contains(norm_ip):
+                continue
+            cached = self.fqdn_cache.get(norm_ip)
+            if (
+                cached is not None and
+                cached["domain"] in self.trusted.factory_domains
+            ):
+                continue
+            self.trusted_users.pop(ip, None)
+            revoked.append((ip, user_info["user"]))
+            logging.info(f"Trusted Connection Revoked, IP: {ip}")
+        for ip, user in revoked:
+            self.server.send_event(
+                "authorization:user_change", ip, user, None
+            )
+
+    async def _handle_trusted_clients_request(
+        self, web_request: WebRequest
+    ) -> Dict[str, List[str]]:
+        if not self._is_local_request(web_request):
+            raise self.server.error(
+                "Unauthorized, request must originate from localhost", 403)
+        req_type = web_request.get_request_type()
+        if req_type == RequestType.GET:
+            return self.trusted.export()
+        if req_type == RequestType.POST:
+            entries: List[str] = web_request.get_list("clients")
+            try:
+                planned = self.trusted.parse_user_entries(entries)
+            except ValueError as e:
+                raise self.server.error(str(e)) from None
+        elif req_type == RequestType.DELETE:
+            planned = []
+        else:
+            raise self.server.error("Invalid Request Method", 405)
+        async with self.trusted_clients_lock:
+            await self._store_user_clients(planned)
+            self.trusted.apply_user(planned)
+            await self._evict_revoked_trusted_users()
+            if planned:
+                logging.info(
+                    "User Trusted Clients Updated:\n" +
+                    "\n".join(format_network(n) for n in planned))
+            else:
+                logging.info("User Trusted Clients Cleared")
+            return self.trusted.export()
 
     async def _handle_refresh_jwt(self,
                                   web_request: WebRequest
@@ -946,12 +1114,10 @@ class Authorization:
         return None
 
     async def _check_authorized_ip(self, ip: IPAddr) -> bool:
-        if ip in self.trusted_ips:
+        ip = unwrap_ipv4_mapped(ip)
+        if self.trusted.contains(ip):
             return True
-        for rng in self.trusted_ranges:
-            if ip in rng:
-                return True
-        if self.trusted_domains:
+        if self.trusted.factory_domains:
             if ip in self.fqdn_cache:
                 fqdn: str = self.fqdn_cache[ip]["domain"]
             else:
@@ -968,7 +1134,7 @@ class Authorization:
                         "expires_at": time.time() + FQDN_CACHE_TIMEOUT,
                         "domain": fqdn
                     }
-            return fqdn in self.trusted_domains
+            return fqdn in self.trusted.factory_domains
         return False
 
     async def _check_trusted_connection(
